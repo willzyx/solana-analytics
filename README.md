@@ -1,7 +1,8 @@
 # solana-analytics
 
 A small, dependency-light CLI that walks a Solana wallet's entire transaction
-history and exports every **direct** SOL and SPL-token transfer to a CSV file.
+history and prints a per-token summary of every **direct** SOL and SPL-token
+transfer: who sent what, who received what, and the totals.
 
 It is built for the cases where you need a plain ledger of "money in, money
 out" for one address — bookkeeping, tax export, reconciling a treasury wallet,
@@ -11,7 +12,7 @@ paid analytics API. All it needs is Python and a Solana JSON-RPC endpoint.
 ## What counts as a "direct transfer"
 
 This is the one thing worth understanding before you run it, because it decides
-what ends up in the CSV.
+what ends up in the report.
 
 A transaction is exported only if **every** one of its top-level instructions is
 a plain transfer:
@@ -51,14 +52,14 @@ pip install -r requirements.txt
 ## Usage
 
 ```bash
-python3 export_transfers.py --address <WALLET_ADDRESS> --out transfers.csv
+python3 export_transfers.py --address <WALLET_ADDRESS>
 ```
 
 | Flag | Default | Description |
 | --- | --- | --- |
 | `--address` | *(required)* | Wallet address to scan. |
 | `--rpc-url` | `https://api.mainnet-beta.solana.com` | Solana JSON-RPC endpoint. |
-| `--out` | `transfers.csv` | Path of the CSV to write. |
+| `--out` | *(stdout only)* | Also write the report to this file. |
 | `--cache-dir` | `./cache` | Where fetched transactions are cached. Each wallet gets its own subdirectory. |
 | `--include-failed` | off | Also export transfers from transactions that failed on-chain. |
 | `--max-signatures` | *(all)* | Stop after this many signatures per scanned address. Useful for a quick look at a large wallet. |
@@ -77,39 +78,71 @@ python3 export_transfers.py \
   --rpc-url https://<your-provider-endpoint> \
   --max-signatures 50 \
   --cache-dir /tmp/solana-cache \
-  --out /tmp/sample.csv
+  --out /tmp/report.txt
 ```
 
 ## Output
 
-One CSV row per transfer instruction. A single transaction that contains
-several transfers produces several rows, all sharing the same signature.
+An aligned text report on stdout, one section per token, ordered by volume.
+Within a section, incoming transfers are grouped by sender and outgoing ones by
+recipient, each transfer listed with its timestamp, followed by subtotals, the
+direction totals and a net line.
 
-| Column | Description |
-| --- | --- |
-| `signature` | Transaction signature. |
-| `datetime_utc` | Block time as an ISO-8601 UTC timestamp. Empty if the RPC reports no block time. |
-| `slot` | Slot the transaction landed in. |
-| `direction` | `in`, `out`, or `self` — relative to the scanned wallet. |
-| `asset_type` | `SOL` or `SPL`. |
-| `mint` | SPL mint address; empty for SOL. |
-| `amount` | Decimal amount in whole units, already scaled by the mint's decimals (not lamports or raw base units). |
-| `counterparty_address` | The other wallet. For SPL transfers this is the *owner* of the token account, not the token account itself; `UNKNOWN` when the owner cannot be resolved from the transaction's balance records. |
-| `status` | `success`, or `failed` when `--include-failed` is used. |
+Tokens are labelled with their real symbol, resolved on-chain: from the
+`tokenMetadata` extension for Token-2022 mints, and from the Metaplex metadata
+account for classic SPL mints. A mint with no metadata is shown as a truncated
+address instead.
 
-An illustrative excerpt — every signature, address and mint below is a
-placeholder, not a real on-chain value:
+Transfers below `0.001` are treated as dust and collapsed into a single line
+per direction rather than listed one by one. Wallets attract a lot of 1-lamport
+spam, and without this a report is mostly noise. **Collapsed transfers are
+still counted in the totals** — the summary never disagrees with the chain. The
+threshold is the `DUST_BELOW` constant in the script.
 
-```csv
-signature,datetime_utc,slot,direction,asset_type,mint,amount,counterparty_address,status
-ExampleSignatureAAA...AAA,2026-01-15T09:04:11+00:00,300000001,in,SOL,,1.5,ExampleSenderAAA...AAA,success
-ExampleSignatureBBB...BBB,2026-01-15T09:07:35+00:00,300000042,out,SPL,ExampleMintCCC...CCC,250,ExampleRecipientDDD...DDD,success
+An illustrative excerpt — every address below is a placeholder, not a real
+on-chain value:
+
+```
+Wallet:  ExampleWalletAAA...AAA
+Period:  2026-01-15 .. 2026-03-02
+Scanned: 324 transactions -> 100 with transfers, 211 not a direct transfer, 13 failed, 0 without data
+Dust:    below 0.001, collapsed but still counted in totals
+
+======== USDC  ExampleMintBBB...BBB ========
+
+IN
+  ExampleSenderCCC...CCC
+      2026-01-15T09:04:11                     2500
+      2026-02-03T18:22:40                     2500
+      subtotal (2 transfers)                  5000
+  TOTAL IN (2 transfers)                      5000
+
+OUT
+  ExampleRecipientDDD...DDD
+      2026-03-02T11:47:09                      750
+  TOTAL OUT (1 transfer)                       750
+
+NET                                           4250
+
+======== SOL  native ========
+
+IN
+  ExampleSenderCCC...CCC
+      2026-01-15T09:03:58               1.12690785
+  dust: 88 transfers from 37 addresses 0.000020086
+  TOTAL IN (89 transfers)              1.126927936
+
+OUT
+  (none)
+  TOTAL OUT (0 transfers)                        0
+
+NET                                    1.126927936
 ```
 
-Amounts are written exactly as the division works out — `250`, not
-`250.000000` — so parse them as decimals rather than matching on a fixed
-number of digits. Rows are sorted by slot, then by signature, so the file
-reads chronologically.
+Amounts are printed in plain decimal notation, never scientific — a single
+lamport reads as `0.000000001` — and with no trailing zeros. A `self` section
+appears for transfers where the wallet is both sender and recipient; those are
+left out of the net.
 
 ## How it works
 
@@ -123,9 +156,12 @@ reads chronologically.
 3. **Fetch each transaction.** `getTransaction` with `jsonParsed` encoding.
    Every response is cached on disk under `--cache-dir`, keyed by signature, so
    re-runs cost nothing and an interrupted scan resumes where it stopped.
-4. **Classify and export.** Apply the rule described above, resolve token
-   account owners and decimals from the transaction's pre/post token balances,
-   and write the rows out.
+4. **Classify.** Apply the rule described above, resolving token account
+   owners and decimals from the transaction's pre/post token balances.
+5. **Label and summarise.** Look up each mint's symbol (cached under
+   `<cache-dir>/mints/`, separately from the transaction cache, since a symbol
+   does not depend on the wallet), group the transfers per token and
+   counterparty, and render the report.
 
 Throughout, RPC calls retry with exponential backoff and honour `Retry-After`
 on HTTP 429 and 503. Amounts are computed with `Decimal`, never floats, so no
@@ -153,7 +189,13 @@ Known and intentional, so you can judge whether the output is what you need:
 - **Failed transactions are skipped** unless you pass `--include-failed`.
 - **The cache never expires.** It is keyed by signature and confirmed
   transactions are immutable, so this is safe — but the directory grows without
-  bound and is yours to clean up.
+  bound and is yours to clean up. Token symbols are cached the same way, so a
+  token renamed after your first scan keeps its old label until you delete its
+  file under `<cache-dir>/mints/`.
+- **One dust threshold for every asset.** `0.001` is compared against the whole
+  unit amount, whether that is SOL or a token, so a genuinely small transfer of
+  a high-value token is collapsed along with the spam. It still counts towards
+  the totals.
 
 ## License
 
