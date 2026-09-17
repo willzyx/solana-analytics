@@ -602,7 +602,7 @@ def main():
         counts[status] += 1
         if tx_rows:
             rows.extend(tx_rows)
-        if i % 100 == 0 or i == len(signatures):
+        if i % 10 == 0 or i == len(signatures):
             print(f"  processed {i}/{len(signatures)} signatures...")
 
     sections = aggregate(rows)
